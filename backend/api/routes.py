@@ -10,10 +10,11 @@ from datetime import datetime, timezone
 from backend.models.research import ResearchRequest
 from backend.services.research import NoResearchSourcesError, run_research
 from backend.services.storage import get_research, list_research, list_gap_analyses
-from backend.services.documents import ingest_pdf
+from backend.services.documents import OCRProcessingError, OCRUnavailableError, ingest_pdf
 from backend.services.gap_analysis import run_gap_analysis
 from backend.services.storage import get_gap_analysis
 from backend.services.gap_analysis import compare_paper_records
+from backend.services.ollama import get_ollama_status
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -29,11 +30,20 @@ def app_config() -> dict[str, bool]:
     """Expose configured capabilities, never secret values."""
     import os
 
+    ollama_status = get_ollama_status()
+    has_remote_llm_key = bool(os.getenv("OPENAI_API_KEY"))
+    llm_ready = has_remote_llm_key or (
+        ollama_status["ollama_available"] and ollama_status["chat_model_available"]
+    )
+    embedding_ready = has_remote_llm_key or (
+        ollama_status["ollama_available"] and ollama_status["embedding_model_available"]
+    )
     return {
         "web_search": bool(os.getenv("TAVILY_API_KEY")),
         "tavily_configured": bool(os.getenv("TAVILY_API_KEY")),
-        "llm": bool(os.getenv("OPENAI_API_KEY") or os.getenv("OPENAI_BASE_URL", "").startswith(("http://localhost", "http://127.0.0.1"))),
-        "pdf_ingestion": True,
+        "llm": llm_ready,
+        "pdf_ingestion": embedding_ready,
+        **ollama_status,
     }
 
 
@@ -240,6 +250,10 @@ async def upload_document(file: UploadFile = File(...)):
     except ValueError as exc:
         status_code = 503 if "OPENAI_API_KEY" in str(exc) else 422
         raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    except OCRUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except OCRProcessingError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.exception("PDF processing request failed: %s", exc)
         raise HTTPException(status_code=502, detail=str(exc)) from exc

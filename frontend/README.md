@@ -1,6 +1,6 @@
 # Atlas Research Frontend
 
-The frontend is a React application built with Vite. It provides the research desk, comparative evidence matrix, research gap analysis, PDF upload and PDF-only question answering, and report and matrix export views.
+The frontend is a React application built with Vite. It provides the research desk, comparative evidence matrix, research gap analysis, PDF upload and PDF-only question answering, and report and matrix export views. Scanned PDF uploads can use the backend's optional local Tesseract OCR support.
 
 ## Run locally
 

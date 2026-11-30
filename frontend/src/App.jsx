@@ -144,6 +144,7 @@ function App() {
   const [busy, setBusy] = useState(false)
   const [step, setStep] = useState(0)
   const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
   const [section, setSection] = useState('desk')
   const [analysisTopic, setAnalysisTopic] = useState('')
   const [analysis, setAnalysis] = useState(null)
@@ -171,7 +172,7 @@ function App() {
 
   const run = async (value = topic) => {
     if (value.trim().length < 5) { setError('Enter a research topic with at least five characters.'); return }
-    setBusy(true); setError(''); setReport(null); setStep(1)
+    setBusy(true); setError(''); setNotice(''); setReport(null); setStep(1)
     const timer = setInterval(() => setStep((current) => Math.min(current + 1, 3)), 2500)
     try {
       const response = await api('/api/research', { method: 'POST', timeoutMs: RESEARCH_API_TIMEOUT_MS, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ topic: value, document_only: documentOnly }) })
@@ -188,10 +189,14 @@ function App() {
   const upload = async (event) => {
     const file = event.target.files?.[0]
     if (!file) return
-    setError('')
+    setError(''); setNotice('')
     const body = new FormData(); body.append('file', file)
-    try { await api('/api/documents', { method: 'POST', timeoutMs: 240_000, body }); await loadSidebar() }
-    catch (e) { setError(e.message) }
+    try {
+      const response = await api('/api/documents', { method: 'POST', timeoutMs: 240_000, body })
+      const uploaded = await response.json()
+      await loadSidebar()
+      if (uploaded.ocr_used) setNotice(`Scanned pages processed with OCR: ${uploaded.ocr_pages.join(', ')}.`)
+    } catch (e) { setError(e.message) }
     event.target.value = ''
   }
 
@@ -265,7 +270,14 @@ function App() {
             <div className="research-box"><div className="input-top"><span className="input-label">RESEARCH QUESTION</span><span className="input-hint">Be specific for better results</span></div><textarea value={topic} onChange={(e) => setTopic(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) run() }} placeholder="e.g. How is AI changing early cancer detection?" rows={2} /><div className="document-only-option"><label><input type="checkbox" checked={documentOnly} disabled={!documents.length} onChange={(event) => setDocumentOnly(event.target.checked)}/> Answer from uploaded PDFs only</label><small>Uses only relevant document excerpts and abstains when they do not support an answer.</small></div><div className="input-footer"><span className="secure-note">↗ {documentOnly ? 'Web search is disabled for this question' : 'Searches the web and your PDF library'}</span><button className="research-button" onClick={() => run()} disabled={busy}>{busy ? 'Researching…' : <>Start research <span>→</span></>}</button></div></div>
             <div className="workflow">{['Plan question', 'Find sources', 'Analyze evidence', 'Write report'].map((label, i) => <div className={`workflow-step ${step > i ? 'complete' : step === i + 1 ? 'current' : ''}`} key={label}><span className="step-number">{step > i ? '✓' : `0${i + 1}`}</span><span>{label}</span>{i < 3 && <span className="step-line" />}</div>)}</div>
             <div className="feature-row"><div className="feature-card"><span className="feature-icon purple">⌕</span><div><b>Grounded in sources</b><p>Web results with preserved URLs and citations.</p></div></div><div className="feature-card"><span className="feature-icon green">▤</span><div><b>Your documents, included</b><p>Upload PDFs for semantic retrieval and analysis.</p></div></div><div className="feature-card"><span className="feature-icon amber">✳</span><div><b>Evidence-led reports</b><p>Findings and interpretation kept distinct.</p></div></div></div>
-            {(!config.llm || !config.web_search) && <div className="setup-note"><b>Connect research services to get started</b><span>Start local Ollama and set TAVILY_API_KEY in the backend <code>.env</code> file. See README for setup.</span></div>}
+            {(!config.llm || !config.web_search || !config.pdf_ingestion) && <div className="setup-note"><b>Connect research services to get started</b><span>
+              {!config.web_search && <>Set TAVILY_API_KEY in the backend <code>.env</code> file for web research. </>}
+              {config.ollama_configured && !config.ollama_available && 'Start Ollama at the configured local endpoint. '}
+              {config.ollama_available && !config.chat_model_available && 'The configured local chat model is unavailable; check OPENAI_MODEL and install that model. '}
+              {config.ollama_available && config.chat_model_available && !config.embedding_model_available && 'The configured local embedding model is unavailable; check OPENAI_EMBEDDING_MODEL and install that model. '}
+              {!config.ollama_configured && !config.llm && 'Start local Ollama and configure the backend environment. '}
+              See README for setup.
+            </span></div>}
           </section>}
           {section !== 'desk' && <section className="analysis-view"><div className="eyebrow">EVIDENCE SYNTHESIS</div><h1 className="analysis-title">{section === 'gaps' ? 'Research Gap Analysis' : 'Research Evidence Matrix'}</h1><p className="intro">Compare source-reported research details and assess potential gaps against retrieved web and PDF evidence.</p>
             <div className="research-box analysis-form"><div className="input-top"><span className="input-label">RESEARCH TOPIC OR QUESTION</span><span className="input-hint">Uses Tavily and indexed PDFs</span></div><textarea value={analysisTopic} onChange={(e) => setAnalysisTopic(e.target.value)} placeholder="e.g. Explainable AI for early cancer detection" rows={2}/><div className="input-footer"><span className="secure-note">Summaries are interpretations; verify source records.</span><button className="research-button" onClick={runGapAnalysis} disabled={analysisBusy}>{analysisBusy ? 'Analyzing…' : 'Analyze evidence →'}</button></div></div>
@@ -278,7 +290,8 @@ function App() {
             </>}
           </section>}
           {busy && <div className="loading-card"><span className="loader" /><div><b>Following the evidence</b><p>{['Planning your research question', 'Searching trusted sources', 'Analyzing evidence and your documents', 'Writing your report'][Math.max(0, step - 1)]}…</p></div></div>}
-          {error && <div className="error-banner"><span>!</span><div><b>We couldn’t complete that request</b><p>{error}</p></div><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
+          {error && <div className="error-banner" role="alert"><span>!</span><div><b>We couldn’t complete that request</b><p>{error}</p></div><button onClick={() => setError('')} aria-label="Dismiss">×</button></div>}
+          {notice && <p className="source-footnote" role="status">{notice}</p>}
           {report && <section className="report-layout"><div className="report-main"><button className="back-link" onClick={() => setReport(null)}>← Research desk</button><div className="report-kicker">RESEARCH BRIEF <span>·</span> {new Date(report.created_at).toLocaleDateString()}</div><h1 className="report-title">{report.topic}</h1><div className="report-meta"><span className="report-pill">Evidence synthesis</span>{documentEvidencePresentation(report.evidence_status) && <span className={`evidence-status ${report.evidence_status}`} role="status">{documentEvidencePresentation(report.evidence_status).label}</span>}<span>{report.sources.filter((source) => source.kind !== 'document').length} web sources</span>{report.sources.some((source) => source.kind === 'document') && <span>{report.sources.filter((source) => source.kind === 'document').length} PDF passages</span>}</div>{documentEvidencePresentation(report.evidence_status)?.abstentionMessage && <p className="abstention-message" role="status">{documentEvidencePresentation(report.evidence_status).abstentionMessage}</p>}<article className="report-body">{reportParts.map((line, i) => line.startsWith('#') ? <h2 key={i}>{line.replace(/^#+\s*/, '')}</h2> : line.trim() ? <p key={i}><InlineReport text={line.replace(/^[-*]\s+/, '• ')} sources={report.sources} /></p> : null)}</article><div className="report-actions"><a className="export-button" href={`${API}/api/research/${report.id}/export`}>↓ Export report</a><span>Generated from retrieved evidence</span></div></div>
               <aside className="sources-panel">
                 <div className="sources-heading"><span className="source-icon">?</span><div><b>Sources & evidence</b><small>{report.sources.filter((source) => source.kind !== 'document').length} web sources · {report.sources.filter((source) => source.kind === 'document').length} documents</small></div></div>

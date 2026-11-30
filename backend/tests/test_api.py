@@ -10,6 +10,7 @@ from backend.main import app
 from backend.main import load_project_environment
 from backend.services import documents
 from backend.services import research
+from backend.services import ollama
 from backend.services.research import _synthesize, _validate_report_evidence, _answer_from_documents, INSUFFICIENT_DOCUMENT_EVIDENCE
 from backend.services.storage import get_research, initialize_storage, list_research
 from backend.services.storage import get_gap_analysis
@@ -29,8 +30,57 @@ def test_health_and_capability_state(monkeypatch, tmp_path):
             "web_search": False,
             "tavily_configured": False,
             "llm": False,
-            "pdf_ingestion": True,
+            "pdf_ingestion": False,
+            "ollama_configured": False,
+            "ollama_available": False,
+            "chat_model_available": False,
+            "embedding_model_available": False,
         }
+
+
+def test_ollama_status_checks_connectivity_and_configured_models(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "llama3.2:1b")
+    monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", "nomic-embed-text")
+    monkeypatch.setattr(
+        ollama.httpx, "get",
+        lambda url, **kwargs: httpx.Response(200, json={
+            "models": [{"name": "llama3.2:1b"}, {"name": "nomic-embed-text:latest"}],
+        }, request=httpx.Request("GET", url)),
+    )
+
+    assert ollama.get_ollama_status() == {
+        "ollama_configured": True,
+        "ollama_available": True,
+        "chat_model_available": True,
+        "embedding_model_available": True,
+    }
+
+
+def test_ollama_status_reports_unreachable_service_and_missing_models(monkeypatch):
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
+    monkeypatch.setenv("OPENAI_MODEL", "missing-chat-model")
+    monkeypatch.setenv("OPENAI_EMBEDDING_MODEL", "missing-embedding-model")
+    monkeypatch.setattr(
+        ollama.httpx, "get",
+        lambda url, **kwargs: httpx.Response(
+            200, json={"models": [{"name": "other-model"}]}, request=httpx.Request("GET", url)
+        ),
+    )
+
+    status = ollama.get_ollama_status()
+    assert status["ollama_available"] is True
+    assert status["chat_model_available"] is False
+    assert status["embedding_model_available"] is False
+
+    monkeypatch.setattr(
+        ollama.httpx, "get",
+        lambda *args, **kwargs: (_ for _ in ()).throw(httpx.ConnectError("offline")),
+    )
+    status = ollama.get_ollama_status()
+    assert status["ollama_configured"] is True
+    assert status["ollama_available"] is False
+    assert status["chat_model_available"] is False
 
 
 def test_research_input_validation_and_missing_search_key(monkeypatch, tmp_path):
@@ -64,6 +114,124 @@ def test_pdf_upload_rejects_invalid_and_non_pdf(monkeypatch, tmp_path):
         assert client.post("/api/documents", files={"file": ("notes.txt", b"text")}).status_code == 400
         response = client.post("/api/documents", files={"file": ("notes.pdf", b"not a PDF")})
         assert response.status_code == 422
+
+
+def _image_pdf(*, text: str | None = None) -> bytes:
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    if text:
+        page.insert_text((72, 72), text)
+    if not text:
+        image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 64, 64), 0)
+        page.insert_image(page.rect, pixmap=image)
+    content = pdf.tobytes()
+    pdf.close()
+    return content
+
+
+def test_scanned_pdf_ocr_reports_missing_tesseract_without_embedding(monkeypatch):
+    monkeypatch.setattr(documents.shutil, "which", lambda _: None)
+    monkeypatch.setattr(documents, "_embed", lambda _: pytest.fail("OCR availability is checked before embedding"))
+
+    with pytest.raises(documents.OCRUnavailableError, match="Tesseract OCR is unavailable"):
+        documents.ingest_pdf("scan.pdf", _image_pdf())
+
+
+def test_scanned_pdf_ocr_indexes_text_and_preserves_page_citation(monkeypatch, tmp_path):
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    monkeypatch.setenv("RESEARCH_DB_PATH", str(tmp_path / "research.db"))
+    initialize_storage()
+    monkeypatch.setattr(documents.shutil, "which", lambda _: "tesseract")
+    monkeypatch.setattr(documents, "_embed", lambda texts: [[0.1, 0.2, 0.3] for _ in texts])
+    recognized_text = "OCR found payment fraud evidence on this scanned second page."
+    ocr_page = object()
+    original_get_text = pymupdf.Page.get_text
+    monkeypatch.setattr(pymupdf.Page, "get_textpage_ocr", lambda self, **kwargs: ocr_page)
+
+    def get_text(page, *args, **kwargs):
+        if kwargs.get("textpage") is ocr_page:
+            return recognized_text
+        return original_get_text(page, *args, **kwargs)
+
+    monkeypatch.setattr(pymupdf.Page, "get_text", get_text)
+    pdf = pymupdf.open()
+    pdf.new_page().insert_text((72, 72), "This selectable-text first page has enough characters to skip OCR.")
+    image = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 64, 64), 0)
+    pdf.new_page().insert_image(pymupdf.Rect(0, 0, 595, 842), pixmap=image)
+    contents = pdf.tobytes()
+    pdf.close()
+
+    uploaded = documents.ingest_pdf("mixed.pdf", contents)
+    matches = documents.retrieve_document_chunks("payment fraud evidence")
+
+    assert uploaded["ocr_used"] is True
+    assert uploaded["ocr_pages"] == [2]
+    ocr_match = next(match for match in matches if "OCR found" in match["text"])
+    assert ocr_match["page_start"] == 2
+    assert ocr_match["ocr_used"] is True
+
+
+def test_password_protected_pdf_is_rejected(monkeypatch):
+    pdf = pymupdf.open()
+    pdf.new_page().insert_text((72, 72), "Password-protected source text.")
+    contents = pdf.tobytes(
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        owner_pw="owner",
+        user_pw="user",
+    )
+    pdf.close()
+
+    with pytest.raises(ValueError, match="password-protected"):
+        documents.ingest_pdf("protected.pdf", contents)
+
+
+def test_empty_pdf_is_rejected_with_readable_error():
+    pdf = pymupdf.open()
+    pdf.new_page()
+    contents = pdf.tobytes()
+    pdf.close()
+
+    with pytest.raises(ValueError, match="No readable text was extracted"):
+        documents.ingest_pdf("empty.pdf", contents)
+
+
+def test_ocr_unavailable_is_a_clear_upload_service_error(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCH_DB_PATH", str(tmp_path / "research.db"))
+    monkeypatch.setattr(documents.shutil, "which", lambda _: None)
+
+    with TestClient(app) as client:
+        response = client.post("/api/documents", files={"file": ("scan.pdf", _image_pdf())})
+
+    assert response.status_code == 503
+    assert "Tesseract OCR is unavailable" in response.json()["detail"]
+
+
+def test_multiple_uploaded_pdfs_retrieve_distinct_document_references(monkeypatch, tmp_path):
+    monkeypatch.setenv("RESEARCH_DB_PATH", str(tmp_path / "research.db"))
+    monkeypatch.setenv("CHROMA_PATH", str(tmp_path / "chroma"))
+    monkeypatch.setattr(documents, "_embed", lambda texts: [[float(index + 1), 0.1, 0.3] for index, _ in enumerate(texts)])
+
+    pdfs = []
+    for text in (
+        "Card payment fraud research reports transaction anomaly evidence in the first source.",
+        "Online payment fraud research reports transaction risk evidence in the second source.",
+    ):
+        pdf = pymupdf.open()
+        pdf.new_page().insert_text((72, 72), text)
+        pdfs.append(pdf.tobytes())
+        pdf.close()
+
+    with TestClient(app) as client:
+        for index, content in enumerate(pdfs, start=1):
+            uploaded = client.post(
+                "/api/documents",
+                files={"file": (f"study-{index}.pdf", content, "application/pdf")},
+            )
+            assert uploaded.status_code == 200
+        matches = documents.retrieve_document_chunks("payment fraud transaction evidence", limit=8)
+
+    assert {match["name"] for match in matches} == {"study-1.pdf", "study-2.pdf"}
+    assert all(match["page_start"] == 1 for match in matches)
 
 
 def test_pdf_upload_reports_missing_embedding_key(monkeypatch, tmp_path):

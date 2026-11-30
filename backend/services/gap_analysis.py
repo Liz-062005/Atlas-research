@@ -735,7 +735,7 @@ def run_gap_analysis(topic: str) -> dict:
 
     if records:
         if ollama_failures:
-            summary = f"Per-paper Ollama extraction validated {ollama_successes} of {len(extracted_papers)} papers; {sanitized_field_count} unsupported/misclassified fields were marked Not reported; {len(ollama_failures)} papers used exact-source fallback after one repair attempt. Cross-paper gap candidates are derived only from explicit quoted limitations/future directions."
+            summary = f"Per-paper Ollama extraction validated {ollama_successes} of {len(extracted_papers)} papers; {sanitized_field_count} unsupported/misclassified fields were marked Not reported; {len(ollama_failures)} papers used exact-source fallback after extraction failed. Cross-paper gap candidates are derived only from explicit quoted limitations/future directions."
         else:
             summary = f"Per-paper Ollama extraction returned schema-valid, source-checked JSON for all {ollama_successes} papers; {sanitized_field_count} unsupported/misclassified fields were marked Not reported. Cross-paper gap candidates are derived only from explicit quoted limitations/future directions."
         analysis = {"papers": extracted_papers, "gaps": [], "summary": summary}
